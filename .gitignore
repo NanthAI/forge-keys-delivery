@@ -1,0 +1,4 @@
+staged-keys/
+src/staged-manifest.mjs
+node_modules/
+.wrangler/

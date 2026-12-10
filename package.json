@@ -1,0 +1,14 @@
+{
+  "name": "forge-keys-delivery",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Isolated release delivery repository for https://keys.nanthai.app (Forge Development-secrets passkey ceremony).",
+  "engines": {
+    "node": ">=24.22.1 <25"
+  },
+  "scripts": {
+    "self-test": "node scripts/test-worker.mjs --self-test"
+  }
+}

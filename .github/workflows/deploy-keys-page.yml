@@ -1,0 +1,105 @@
+name: Verify and deploy keys.nanthai.app
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Stage and test locally without deploying to Cloudflare
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keys-page-delivery
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.1'
+      - name: Self-test hybrid Ed25519 + ML-DSA-65 staging and Worker probe contract
+        run: node scripts/test-worker.mjs --self-test
+      - name: Verify committed signed artifacts (when present)
+        run: |
+          shopt -s nullglob
+          dirs=()
+          for f in artifacts/*/release.json; do
+            dirs+=("$(dirname "$f")")
+          done
+          if [ "${#dirs[@]}" -eq 0 ]; then
+            echo "No signed artifacts committed under artifacts/ yet; self-test passed."
+            exit 0
+          fi
+          rm -rf ./staged-keys
+          node scripts/keys-page-delivery.mjs stage TRUST.json ./staged-keys "${dirs[@]}"
+          node scripts/build-worker-bundle.mjs ./staged-keys ./src/staged-manifest.mjs
+          node scripts/test-worker.mjs TRUST.json "${dirs[@]}"
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.dry_run != true
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: keys-production
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.1'
+      - name: Stage verified signed artifacts and build Worker bundle
+        id: stage
+        run: |
+          shopt -s nullglob
+          dirs=()
+          for f in artifacts/*/release.json; do
+            dirs+=("$(dirname "$f")")
+          done
+          if [ "${#dirs[@]}" -eq 0 ]; then
+            echo "::error::No signed artifacts found under artifacts/*/release.json. Commit the hybrid-signed artifact first."
+            exit 1
+          fi
+          rm -rf ./staged-keys
+          node scripts/keys-page-delivery.mjs stage TRUST.json ./staged-keys "${dirs[@]}"
+          node scripts/build-worker-bundle.mjs ./staged-keys ./src/staged-manifest.mjs
+          node scripts/test-worker.mjs TRUST.json "${dirs[@]}"
+          printf 'dirs=%s\n' "${dirs[*]}" >> "$GITHUB_OUTPUT"
+      - name: Deploy Worker to https://keys.nanthai.app
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.60.0 deploy
+      - name: Probe canonical https://keys.nanthai.app contract
+        run: |
+          read -r -a dirs <<< "${{ steps.stage.outputs.dirs }}"
+          for attempt in 1 2 3 4 5 6; do
+            if out="$(node scripts/keys-page-delivery.mjs probe TRUST.json https://keys.nanthai.app "${dirs[@]}")"; then
+              echo "$out"
+              {
+                echo "### Canonical probe passed: https://keys.nanthai.app"
+                echo '```json'
+                echo "$out"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Probe attempt $attempt failed; waiting 10s for edge/TLS propagation..."
+            sleep 10
+          done
+          echo "::error::Canonical probe failed after 6 attempts."
+          exit 1
